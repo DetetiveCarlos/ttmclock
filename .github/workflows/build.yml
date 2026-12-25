@@ -1,0 +1,29 @@
+name: Build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Extrair e corrigir
+        run: |
+          unzip -o "$(ls *.zip | head -n 1)" -d projeto
+          DIR=$(dirname "$(find projeto -name build.gradle | head -n 1)")
+          echo "DIR=$DIR" >> "$GITHUB_ENV"
+          find "$DIR" -name '*.java' -exec sed -i 's/getServer().getTickManager()/getServerTickManager()/g' {} +
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '9.2.1'
+      - run: gradle -p "$DIR" clean build
+      - uses: actions/upload-artifact@v6
+        with:
+          name: TimeClock
+          path: ${{ env.DIR }}/build/libs/*.jar
