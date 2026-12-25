@@ -1,0 +1,60 @@
+name: Build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Separar tm.clock
+        run: |
+          python3 - <<'FIM'
+          import glob, os, re, sys
+
+          f = [a for a in glob.glob('**/*', recursive=True)
+               if os.path.isfile(a) and re.match(r'tm[ ._-]?clock', os.path.basename(a), re.I)]
+          if not f:
+              sys.exit('ERRO: tm.clock nao encontrado')
+          t = open(f[0], encoding='utf-8-sig').read().replace('\r', '')
+
+          def pos(padrao):
+              m = re.search(padrao, t, re.M)
+              if not m:
+                  sys.exit('ERRO: trecho nao encontrado no tm.clock: ' + padrao)
+              return m.start()
+
+          gradle = pos(r'^plugins \{')
+          plugin = pos(r'^name: TimeClock')
+          config = pos(r'^(# Todos|time-stop:)')
+          java = pos(r'^package ')
+          fim = re.search(r'^name: Build', t, re.M)
+          codigo = t[java:fim.start() if fim else len(t)]
+
+          def salvar(nome, texto):
+              destino = os.path.join('projeto', nome)
+              os.makedirs(os.path.dirname(destino), exist_ok=True)
+              open(destino, 'w', encoding='utf-8').write(texto.strip('\n') + '\n')
+              print('criado', destino)
+
+          salvar('settings.gradle', "rootProject.name = 'TimeClock'")
+          salvar('build.gradle', t[gradle:plugin])
+          salvar('src/main/resources/plugin.yml', t[plugin:config])
+          salvar('src/main/resources/config.yml', t[config:java])
+          for parte in re.split(r'(?m)^(?=package )', codigo):
+              if parte.strip():
+                  classe = re.search(r'public final class (\w+)', parte).group(1)
+                  salvar('src/main/java/com/carlos/timeclock/' + classe + '.java', parte)
+          FIM
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '9.2.1'
+      - run: gradle -p projeto clean build
+      - uses: actions/upload-artifact@v6
+        with:
+          name: TimeClock
+          path: projeto/build/libs/*.jar
