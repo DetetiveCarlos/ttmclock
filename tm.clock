@@ -1,0 +1,547 @@
+========================================================================================
+ARQUIVO: TimeClock/build.gradle
+========================================================================================
+
+plugins {
+    id 'java'
+}
+
+group = 'com.carlos'
+version = '1.0.0'
+
+repositories {
+    mavenCentral()
+    maven {
+        url = 'https://repo.papermc.io/repository/maven-public/'
+    }
+}
+
+dependencies {
+    compileOnly 'io.papermc.paper:paper-api:26.3.build.278-stable'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 25
+}
+
+jar {
+    archiveBaseName = 'TimeClock'
+}
+
+========================================================================================
+ARQUIVO: TimeClock/settings.gradle
+========================================================================================
+
+rootProject.name = 'TimeClock'
+
+========================================================================================
+ARQUIVO: TimeClock/README.md
+========================================================================================
+
+# Time Clock (Paper 26.3)
+
+Plugin Java para ativar um Time Stop global e congelar manualmente os jogadores dentro de um raio.
+
+## Requisitos
+- Paper 26.3
+- Java 25
+- Gradle 8.14+ (ou uma versao compativel com Java 25)
+
+## Compilar
+Na pasta do projeto:
+
+```bash
+gradle clean build
+```
+
+O arquivo sera criado em:
+
+```text
+build/libs/TimeClock-1.0.0.jar
+```
+
+## Instalar no Aternos
+1. Compile o projeto e obtenha `TimeClock-1.0.0.jar`.
+2. No Aternos, abra a secao Plugins e confirme que o servidor usa Paper 26.3.
+3. Envie/instale o JAR conforme as opcoes disponiveis para seu servidor.
+4. Reinicie o servidor.
+5. Edite `plugins/TimeClock/config.yml` e reinicie ou use `/timeclock reload`.
+
+## Comandos
+- `/timeclock give` - entrega o relogio para voce (somente jogador).
+- `/timeclock give <jogador>` - entrega o relogio para outro jogador.
+- `/timeclock reload` - recarrega a configuracao.
+
+Permissao: `timeclock.admin` (OP por padrao).
+
+## Configuracao
+- `duration-ticks`: duracao do Time Stop. 100 ticks = 5 segundos.
+- `cooldown-ticks`: cooldown. 600 ticks = 30 segundos.
+- `radius`: raio em blocos, padrao 96.
+- `freeze-world`: congela a simulacao global via API Paper.
+- `freeze-players`: congela manualmente jogadores proximos, exceto o ativador.
+- `allow-camera`: permite girar a camera sem sair da posicao.
+- `block-interactions` e `block-attacks`: bloqueiam acoes dos jogadores congelados.
+
+## Observacoes tecnicas importantes
+- O congelamento do mundo e global: mobs e simulacao de todas as areas sao afetados, nao apenas entidades dentro dos 96 blocos.
+- O raio de 96 blocos e aplicado ao congelamento manual dos jogadores.
+- O Paper `ServerTickManager` fornece `setFrozen(boolean)` e `isFrozen()`.
+- O contador da duracao usa o `AsyncScheduler` (tempo real), pois tarefas normais baseadas em ticks nao avancariam enquanto o servidor esta congelado.
+- O callback de termino chama `ServerTickManager.setFrozen(false)` no callback do AsyncScheduler para escapar do freeze; a documentacao publica nao declara explicitamente garantias de thread-safety para esse metodo. Teste primeiro em um servidor de teste. Se sua build tiver comportamento diferente, sera necessario ajustar essa parte para a implementacao exata do Paper.
+- Quando o servidor ja esta congelado antes da ativacao, o plugin recusa ativar para nao desfazer um freeze de administrador.
+- O plugin restaura Slowness e Mining Fatigue que ja existiam antes do Time Stop.
+- Cooldown e duracao sao convertidos por 50 ms por tick e usam tempo real; lag do servidor nao alonga a contagem.
+
+Este projeto e um ponto de partida completo, mas precisa ser testado em uma copia do servidor antes de ser usado no mundo principal.
+
+========================================================================================
+ARQUIVO: TimeClock/src/main/resources/plugin.yml
+========================================================================================
+
+name: TimeClock
+version: 1.0.0
+main: com.carlos.timeclock.TimeClockPlugin
+api-version: '26.3'
+author: Carlos
+description: Relogio que congela o mundo e jogadores proximos.
+commands:
+  timeclock:
+    description: Gerencia o Time Clock.
+    usage: /timeclock <give|reload>
+    permission: timeclock.admin
+permissions:
+  timeclock.admin:
+    description: Permite entregar o Time Clock e recarregar a configuracao.
+    default: op
+
+========================================================================================
+ARQUIVO: TimeClock/src/main/resources/config.yml
+========================================================================================
+
+# Todos os tempos sao em ticks (20 ticks = 1 segundo).
+time-stop:
+  duration-ticks: 100
+  cooldown-ticks: 600
+  radius: 96.0
+
+  # Congelamento global do mundo via ServerTickManager do Paper.
+  freeze-world: true
+
+  # Congelamento manual dos jogadores dentro do raio.
+  freeze-players: true
+
+  player-freeze:
+    allow-camera: true
+    block-interactions: true
+    block-attacks: true
+
+  effects:
+    slowness:
+      enabled: true
+      # Amplifier e baseado em zero: 0 = nivel I, 1 = nivel II...
+      amplifier: 255
+    mining-fatigue:
+      enabled: true
+      amplifier: 255
+
+item:
+  material: CLOCK
+  name: "&6&lTime Clock"
+  lore:
+    - "&7Clique com o botao direito para"
+    - "&7parar o tempo ao seu redor."
+    - "&eRaio: 96 blocos"
+
+messages:
+  no-permission: "&cVoce nao tem permissao."
+  player-not-found: "&cJogador nao encontrado."
+  item-received: "&aVoce recebeu o &6Time Clock&a."
+  reloaded: "&aConfiguracao recarregada."
+  cooldown: "&cAguarde &e{seconds}s &cpara usar novamente."
+  already-active: "&cO tempo ja esta parado por outro Time Clock."
+  server-already-frozen: "&cO servidor ja esta congelado. O Time Clock nao vai interferir."
+  activated: "&6&lTIME STOP! &eO tempo foi congelado."
+  ended: "&aO tempo voltou ao normal."
+  no-active-stop: "&cNao ha Time Stop ativo."
+  invalid-item: "&cO material configurado para o relogio e invalido."
+
+========================================================================================
+ARQUIVO: TimeClock/src/main/java/com/carlos/timeclock/TimeClockCommand.java
+========================================================================================
+
+package com.carlos.timeclock;
+
+import org.bukkit.Bukkit;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
+
+public final class TimeClockCommand implements CommandExecutor {
+
+    private final TimeClockPlugin plugin;
+
+    public TimeClockCommand(TimeClockPlugin plugin) {
+        this.plugin = plugin;
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (!sender.hasPermission("timeclock.admin")) {
+            sender.sendMessage(plugin.message("no-permission"));
+            return true;
+        }
+
+        if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
+            plugin.reloadConfig();
+            sender.sendMessage(plugin.message("reloaded"));
+            return true;
+        }
+
+        if ((args.length == 1 || args.length == 2) && args[0].equalsIgnoreCase("give")) {
+            Player target;
+
+            if (args.length == 2) {
+                target = Bukkit.getPlayerExact(args[1]);
+                if (target == null) {
+                    sender.sendMessage(plugin.message("player-not-found"));
+                    return true;
+                }
+            } else if (sender instanceof Player player) {
+                target = player;
+            } else {
+                sender.sendMessage("§cUse: /timeclock give <jogador>");
+                return true;
+            }
+
+            target.getInventory().addItem(plugin.createClockItem()).values()
+                    .forEach(item -> target.getWorld().dropItemNaturally(target.getLocation(), item));
+            target.sendMessage(plugin.message("item-received"));
+            return true;
+        }
+
+        sender.sendMessage("§e/timeclock give - recebe seu proprio relogio");
+        sender.sendMessage("§e/timeclock give <jogador> - entrega para outro jogador");
+        sender.sendMessage("§e/timeclock reload");
+        return true;
+    }
+}
+
+========================================================================================
+ARQUIVO: TimeClock/src/main/java/com/carlos/timeclock/TimeClockPlugin.java
+========================================================================================
+
+package com.carlos.timeclock;
+
+import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
+import org.bukkit.command.PluginCommand;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.java.JavaPlugin;
+
+import java.util.List;
+import java.util.Objects;
+
+public final class TimeClockPlugin extends JavaPlugin {
+
+    private NamespacedKey clockKey;
+    private TimeClockManager timeClockManager;
+
+    @Override
+    public void onEnable() {
+        saveDefaultConfig();
+        clockKey = new NamespacedKey(this, "time_clock");
+        timeClockManager = new TimeClockManager(this);
+
+        PluginCommand command = Objects.requireNonNull(getCommand("timeclock"),
+                "Comando timeclock ausente do plugin.yml");
+        command.setExecutor(new TimeClockCommand(this));
+
+        Bukkit.getPluginManager().registerEvents(new TimeClockListener(this), this);
+        getLogger().info("TimeClock ativado.");
+    }
+
+    @Override
+    public void onDisable() {
+        if (timeClockManager != null) {
+            timeClockManager.shutdown();
+        }
+    }
+
+    public TimeClockManager getTimeClockManager() {
+        return timeClockManager;
+    }
+
+    public NamespacedKey getClockKey() {
+        return clockKey;
+    }
+
+    public ItemStack createClockItem() {
+        String materialName = getConfig().getString("item.material", "CLOCK");
+        Material material = Material.matchMaterial(materialName == null ? "CLOCK" : materialName);
+        if (material == null || !material.isItem()) {
+            getLogger().warning("Material do Time Clock invalido. Usando CLOCK.");
+            material = Material.CLOCK;
+        }
+
+        ItemStack item = new ItemStack(material);
+        ItemMeta meta = item.getItemMeta();
+        if (meta != null) {
+            meta.setDisplayName(color(getConfig().getString("item.name", "&6&lTime Clock")));
+            List<String> lore = getConfig().getStringList("item.lore");
+            meta.setLore(lore.stream().map(TimeClockPlugin::color).toList());
+            meta.getPersistentDataContainer().set(clockKey, PersistentDataType.BYTE, (byte) 1);
+            item.setItemMeta(meta);
+        }
+        return item;
+    }
+
+    public boolean isClock(ItemStack item) {
+        if (item == null || item.getType().isAir() || !item.hasItemMeta()) {
+            return false;
+        }
+        Byte marker = item.getItemMeta().getPersistentDataContainer()
+                .get(clockKey, PersistentDataType.BYTE);
+        return marker != null && marker == (byte) 1;
+    }
+
+    public String message(String path) {
+        return color(getConfig().getString("messages." + path, ""));
+    }
+
+    public static String color(String input) {
+        return ChatColor.translateAlternateColorCodes('&', input == null ? "" : input);
+    }
+}
+
+========================================================================================
+ARQUIVO: TimeClock/src/main/java/com/carlos/timeclock/PlayerFreezeManager.java
+========================================================================================
+
+package com.carlos.timeclock;
+
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.entity.Player;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.player.*;
+import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
+
+import java.util.*;
+
+public final class PlayerFreezeManager {
+
+    private final TimeClockPlugin plugin;
+    private final Map<UUID, FrozenState> frozen = new HashMap<>();
+
+    public PlayerFreezeManager(TimeClockPlugin plugin) {
+        this.plugin = plugin;
+    }
+
+    public void freezeNearby(Player activator, double radius) {
+        if (!plugin.getConfig().getBoolean("time-stop.freeze-players", true)) {
+            return;
+        }
+
+        double radiusSquared = radius * radius;
+        for (Player target : activator.getWorld().getPlayers()) {
+            if (target.getUniqueId().equals(activator.getUniqueId())) {
+                continue;
+            }
+            if (target.getLocation().distanceSquared(activator.getLocation()) > radiusSquared) {
+                continue;
+            }
+            freeze(target);
+        }
+    }
+
+    private void freeze(Player player) {
+        if (frozen.containsKey(player.getUniqueId())) {
+            return;
+        }
+
+        FrozenState state = new FrozenState(player.getLocation().clone());
+        state.oldSlowness = copyEffect(player.getPotionEffect(PotionEffectType.SLOWNESS));
+        state.oldMiningFatigue = copyEffect(player.getPotionEffect(PotionEffectType.MINING_FATIGUE));
+        frozen.put(player.getUniqueId(), state);
+
+        if (plugin.getConfig().getBoolean("time-stop.effects.slowness.enabled", true)) {
+            int amplifier = Math.max(0, plugin.getConfig().getInt("time-stop.effects.slowness.amplifier", 255));
+            player.addPotionEffect(new PotionEffect(PotionEffectType.SLOWNESS,
+                    PotionEffect.INFINITE_DURATION, amplifier, false, false, false), true);
+        }
+        if (plugin.getConfig().getBoolean("time-stop.effects.mining-fatigue.enabled", true)) {
+            int amplifier = Math.max(0, plugin.getConfig().getInt("time-stop.effects.mining-fatigue.amplifier", 255));
+            player.addPotionEffect(new PotionEffect(PotionEffectType.MINING_FATIGUE,
+                    PotionEffect.INFINITE_DURATION, amplifier, false, false, false), true);
+        }
+    }
+
+    public boolean isFrozen(Player player) {
+        return frozen.containsKey(player.getUniqueId());
+    }
+
+    public void handleMove(PlayerMoveEvent event) {
+        Player player = event.getPlayer();
+        FrozenState state = frozen.get(player.getUniqueId());
+        if (state == null || event.getTo() == null) {
+            return;
+        }
+
+        Location to = event.getTo();
+        Location locked = state.location;
+        boolean positionChanged = to.getWorld() != locked.getWorld()
+                || to.getX() != locked.getX()
+                || to.getY() != locked.getY()
+                || to.getZ() != locked.getZ();
+
+        if (!positionChanged) {
+            return;
+        }
+
+        if (plugin.getConfig().getBoolean("time-stop.player-freeze.allow-camera", true)) {
+            Location corrected = locked.clone();
+            corrected.setYaw(to.getYaw());
+            corrected.setPitch(to.getPitch());
+            event.setTo(corrected);
+        } else {
+            event.setCancelled(true);
+        }
+    }
+
+    public boolean shouldBlockInteractions() {
+        return plugin.getConfig().getBoolean("time-stop.player-freeze.block-interactions", true);
+    }
+
+    public boolean shouldBlockAttacks() {
+        return plugin.getConfig().getBoolean("time-stop.player-freeze.block-attacks", true);
+    }
+
+    public void releaseAll() {
+        for (Map.Entry<UUID, FrozenState> entry : new HashMap<>(frozen).entrySet()) {
+            Player player = Bukkit.getPlayer(entry.getKey());
+            if (player != null && player.isOnline()) {
+                restore(player, entry.getValue());
+            }
+        }
+        frozen.clear();
+    }
+
+    public void removeDisconnected(UUID uuid) {
+        // A desconexao encerra o estado temporario; nao ha entidade online para restaurar.
+        frozen.remove(uuid);
+    }
+
+    private void restore(Player player, FrozenState state) {
+        player.removePotionEffect(PotionEffectType.SLOWNESS);
+        player.removePotionEffect(PotionEffectType.MINING_FATIGUE);
+        if (state.oldSlowness != null) {
+            player.addPotionEffect(state.oldSlowness, true);
+        }
+        if (state.oldMiningFatigue != null) {
+            player.addPotionEffect(state.oldMiningFatigue, true);
+        }
+    }
+
+    private PotionEffect copyEffect(PotionEffect effect) {
+        if (effect == null) return null;
+        return new PotionEffect(effect.getType(), effect.getDuration(), effect.getAmplifier(),
+                effect.isAmbient(), effect.hasParticles(), effect.hasIcon());
+    }
+
+    private static final class FrozenState {
+        private final Location location;
+        private PotionEffect oldSlowness;
+        private PotionEffect oldMiningFatigue;
+
+        private FrozenState(Location location) {
+            this.location = location;
+        }
+    }
+}
+
+========================================================================================
+ARQUIVO: TimeClock/src/main/java/com/carlos/timeclock/TimeClockListener.java
+========================================================================================
+
+package com.carlos.timeclock;
+
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.EntityShootBowEvent;
+import org.bukkit.event.player.*;
+import org.bukkit.inventory.EquipmentSlot;
+
+public final class TimeClockListener implements Listener {
+
+    private final TimeClockPlugin plugin;
+
+    public TimeClockListener(TimeClockPlugin plugin) {
+        this.plugin = plugin;
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
+    public void onUseClock(PlayerInteractEvent event) {
+        if (event.getHand() != EquipmentSlot.HAND) return;
+        if (event.getAction() != Action.RIGHT_CLICK_AIR
+                && event.getAction() != Action.RIGHT_CLICK_BLOCK) return;
+        if (!plugin.isClock(event.getItem())) return;
+
+        event.setCancelled(true);
+        plugin.getTimeClockManager().activate(event.getPlayer());
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onMove(PlayerMoveEvent event) {
+        plugin.getTimeClockManager().getPlayerFreezeManager().handleMove(event);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onInteract(PlayerInteractEvent event) {
+        if (plugin.getTimeClockManager().getPlayerFreezeManager().isFrozen(event.getPlayer())
+                && plugin.getTimeClockManager().getPlayerFreezeManager().shouldBlockInteractions()) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onInteractEntity(PlayerInteractEntityEvent event) {
+        if (isFrozenAndInteractionsBlocked(event.getPlayer())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onInteractAtEntity(PlayerInteractAtEntityEvent event) {
+        if (isFrozenAndInteractionsBlocked(event.getPlayer())) event.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onDamage(EntityDamageByEntityEvent event) {
+        Entity damager = event.getDamager();
+        if (damager instanceof Player player
+                && plugin.getTimeClockManager().getPlayerFreezeManager().isFrozen(player)
+                && plugin.getTimeClockManager().getPlayerFreezeManager().shouldBlockAttacks()) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onShoot(EntityShootBowEvent event) {
+        if (event.getEntity() instanceof Player pl
